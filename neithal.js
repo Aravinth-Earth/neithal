@@ -5,7 +5,8 @@
  * that recedes when you touch the water and comes back on its own. The shelf
  * is a native dialog behind the small button in the corner.
  *
- * No network requests, no analytics, no third-party code.
+ * No third-party code. The page-view counter and the events below are
+ * first-party, aggregate counts only.
  */
 (function () {
     "use strict";
@@ -23,6 +24,15 @@
     var shelfBack = document.getElementById("shelf-back");
     var shelfAbout = document.getElementById("shelf-about");
     var openAboutAfterClose = false;
+
+    /* Telemetry: guarded, aggregate counts only. No values, no identifiers. */
+    function track(name, value) {
+        if (typeof window.insights !== "function") return;
+        if (value === undefined) window.insights(name);
+        else window.insights(name, value);
+    }
+
+    track("neithal:app_open");
 
     var COPY = {
         en: {
@@ -150,6 +160,7 @@
         motionToggle.addEventListener("click", function () {
             var next = motionOn() ? "off" : "on";
             doc.setAttribute("data-motion", next);
+            track("neithal:motion_changed", next);
             try {
                 localStorage.setItem("neithal-motion", next);
             } catch (e) {
@@ -187,7 +198,10 @@
     var audio = {
         ctx: null,
         master: null,
-        on: false
+        on: false,
+        startedEver: false,
+        stopSent: false,
+        unsupportedSent: false
     };
 
     function makeNoiseBuffer(ctx) {
@@ -253,9 +267,22 @@
         soundToggle.setAttribute("aria-pressed", on ? "true" : "false");
     }
 
+    function markStarted() {
+        if (audio.startedEver) return;
+        audio.startedEver = true;
+        track("neithal:audio_started");
+    }
+
+    function markUnsupported() {
+        if (soundToggle) soundToggle.hidden = true;
+        if (audio.unsupportedSent) return;
+        audio.unsupportedSent = true;
+        track("neithal:audio_failed", "unsupported");
+    }
+
     function setSound(on) {
         if (!AudioCtor) {
-            if (soundToggle) soundToggle.hidden = true;
+            markUnsupported();
             return;
         }
 
@@ -268,17 +295,45 @@
             }
             if (!ctx) {
                 setSoundUi(false);
+                track("neithal:audio_failed", "create");
                 return;
             }
             audio.on = true;
             if (ctx.state === "suspended" && ctx.resume) {
                 var resume = ctx.resume();
-                if (resume && resume.catch) resume.catch(function () {});
+                if (resume && resume.then) {
+                    var settled = resume.then(function () {
+                        if (!audio.on) return;
+                        if (ctx.state === "running") markStarted();
+                        else track("neithal:audio_blocked", "resume_noop");
+                    });
+                    if (settled && settled.catch) {
+                        settled.catch(function () {
+                            track("neithal:audio_blocked", "resume_rejected");
+                        });
+                    }
+                } else {
+                    track("neithal:audio_blocked", "suspended");
+                }
+            } else if (ctx.state === "running") {
+                markStarted();
+            } else {
+                var state = String(ctx.state || "unknown");
+                track(
+                    "neithal:audio_blocked",
+                    state === "interrupted" || state === "closed"
+                        ? state
+                        : "suspended"
+                );
             }
             var now = ctx.currentTime;
             audio.master.gain.cancelScheduledValues(now);
             audio.master.gain.setTargetAtTime(1, now, 0.9);
         } else {
+            if (audio.on && !audio.stopSent) {
+                audio.stopSent = true;
+                track("neithal:audio_stop");
+            }
             audio.on = false;
             if (audio.ctx) {
                 var offAt = audio.ctx.currentTime;
@@ -295,7 +350,7 @@
 
     if (soundToggle) {
         if (!AudioCtor) {
-            soundToggle.hidden = true;
+            markUnsupported();
         } else {
             soundToggle.addEventListener("click", function () {
                 var next = soundToggle.getAttribute("data-sound") !== "on";
@@ -312,6 +367,15 @@
         } else if (audio.on) {
             var resume = audio.ctx.resume();
             if (resume && resume.catch) resume.catch(function () {});
+        }
+    });
+
+    var abandonmentSent = false;
+    window.addEventListener("pagehide", function () {
+        if (abandonmentSent) return;
+        abandonmentSent = true;
+        if (!audio.startedEver) {
+            track("neithal:audio_abandoned", "never_started");
         }
     });
 
